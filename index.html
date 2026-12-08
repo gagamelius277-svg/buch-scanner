@@ -55,7 +55,10 @@ body.busy button.main:disabled{opacity:.9;filter:none;animation:flow 1.6s linear
 :focus-visible{outline:2px solid var(--g2);outline-offset:3px}
 #status{margin-top:16px;min-height:1.6em;color:var(--mute);text-align:center;font-size:.95rem}
 #status.err{color:var(--err)}
-body.busy #status{background:linear-gradient(90deg,var(--mute),var(--ink),var(--mute));background-size:200% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:flow2 1.8s linear infinite}
+body.busy #status{color:var(--ink);animation:pulse 1.4s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.5}}
+#cancel{display:block;margin:10px auto 0;padding:9px 18px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:inherit;font-size:.9rem;cursor:pointer}
+#cancel[hidden]{display:none}
 .bar{height:6px;margin-top:8px;border-radius:3px;background:var(--line);overflow:hidden}
 .bar i{display:block;height:100%;width:0;border-radius:3px;background:linear-gradient(90deg,var(--g1),var(--g2),var(--g3));transition:width .35s ease}
 .bar.wait i{width:40%;animation:slide 1.2s ease-in-out infinite}
@@ -108,6 +111,7 @@ details pre{white-space:pre-wrap;word-break:break-word;font:.85rem/1.5 ui-monosp
 </div>
 <button class="main" id="go" disabled>Zusammenfassen</button>
 <div id="status" role="status"></div>
+<button id="cancel" hidden>Abbrechen</button>
 <div id="bar" class="bar" hidden><i></i></div>
 
 <section id="out" hidden>
@@ -141,11 +145,13 @@ const MODES = {
 const $ = id => document.getElementById(id);
 let files = [];
 let summaryText = "";
+let cancelled = false;
 
 if (PROXY_URL) $("key").hidden = true;
+$("cancel").onclick = () => { cancelled = true; };
 
 const drop = $("drop"), input = $("file");
-input.addEventListener("change", () => { add([...input.files]); input.value = ""; });
+input.addEventListener("change", async () => { const list = [...input.files]; await add(list); input.value = ""; });
 ["dragover", "dragenter"].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.add("over"); }));
 ["dragleave", "drop"].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove("over"); }));
 drop.addEventListener("drop", ev => add([...ev.dataTransfer.files]));
@@ -282,9 +288,10 @@ async function readPage(worker, page) {
 
 // ---- Video-Modus: Frames abtasten, ruhige Abschnitte = Seiten, schärfster Frame pro Seite ----
 const seek = (v, t) => new Promise(res => {
-  const done = () => { v.removeEventListener("seeked", done); clearTimeout(to); res(); };
-  const to = setTimeout(done, 4000);
-  v.addEventListener("seeked", done); v.currentTime = t;
+  const fin = ok => { v.removeEventListener("seeked", onSeeked); clearTimeout(to); res(ok); };
+  const onSeeked = () => fin(true);
+  const to = setTimeout(() => fin(false), 4000);
+  v.addEventListener("seeked", onSeeked); v.currentTime = t;
 });
 
 function analyse(d, w, h, t) {
@@ -305,17 +312,31 @@ const sigDiff = (a, b) => { let s = 0; for (let k = 0; k < a.length; k++) s += M
 
 async function addVideo(file) {
   const url = URL.createObjectURL(file), v = document.createElement("video");
-  v.muted = true; v.playsInline = true; v.preload = "auto"; v.src = url;
+  v.muted = true; v.playsInline = true; v.setAttribute("playsinline", ""); v.preload = "auto";
+  v.style.cssText = "position:fixed;left:-9999px;top:0;width:2px;height:2px;opacity:0";
+  document.body.append(v); v.src = url;
   document.body.classList.add("busy"); $("go").disabled = true;
+  $("go").textContent = "Video wird verarbeitet …"; cancelled = false; $("cancel").hidden = false;
+  status("Video wird geladen … (" + Math.round(file.size / 1048576) + " MB)"); progress("wait");
   try {
-    await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error("Das Video konnte nicht gelesen werden.")); });
+    await new Promise((res, rej) => {
+      const to = setTimeout(() => rej(new Error("Das Video lässt sich in diesem Browser nicht laden. Versuche ein kürzeres Video oder eine niedrigere Auflösung.")), 20000);
+      v.onloadedmetadata = () => { clearTimeout(to); res(); };
+      v.onerror = () => { clearTimeout(to); rej(new Error("Das Video konnte nicht gelesen werden (Format oder Größe).")); };
+      v.load();
+    });
+    try { await Promise.race([v.play(), new Promise(r => setTimeout(r, 3000))]); v.pause(); } catch {}
     const dur = v.duration;
     if (!isFinite(dur) || dur < 1) throw new Error("Das Video ist zu kurz oder unlesbar.");
     const step = Math.max(0.2, dur / 600), sw = 480, sh = Math.max(1, Math.round(sw * v.videoHeight / v.videoWidth));
     const c = document.createElement("canvas"); c.width = sw; c.height = sh;
     const ctx = c.getContext("2d", { willReadFrequently: true }), samples = [];
-    for (let t = 0; t < dur; t += step) {
-      await seek(v, Math.min(t, dur - 0.05));
+    let fails = 0;
+    for (let t = 0.05; t < dur; t += step) {
+      if (cancelled) throw new Error("Abgebrochen.");
+      if (await seek(v, Math.min(t, dur - 0.05))) fails = 0;
+      else if (++fails >= 3) throw new Error("Dein Browser lässt das Video nicht Bild für Bild lesen. Bitte ein kürzeres Video oder eine niedrigere Auflösung versuchen.");
+      await new Promise(r => requestAnimationFrame(r));
       ctx.drawImage(v, 0, 0, sw, sh);
       samples.push(analyse(ctx.getImageData(0, 0, sw, sh).data, sw, sh, t));
       progress(t / dur * 0.8); status("Video wird analysiert … " + Math.round(t / dur * 100) + " %");
@@ -339,7 +360,7 @@ async function addVideo(file) {
     const fctx = full.getContext("2d");
     for (let i = 0; i < best.length; i++) {
       status("Beste Bilder werden ausgewählt … " + (i + 1) + " von " + best.length); progress(0.8 + 0.2 * i / best.length);
-      await seek(v, best[i].t); fctx.drawImage(v, 0, 0, full.width, full.height);
+      if (cancelled) throw new Error("Abgebrochen."); await seek(v, best[i].t); await new Promise(r => requestAnimationFrame(r)); fctx.drawImage(v, 0, 0, full.width, full.height);
       const blob = await new Promise(r => full.toBlob(r, "image/jpeg", 0.92));
       files.push({ file: blob, url: URL.createObjectURL(blob) });
     }
@@ -348,14 +369,15 @@ async function addVideo(file) {
   } catch (e) {
     status(e.message || String(e), true);
   } finally {
-    URL.revokeObjectURL(url); progress(null); document.body.classList.remove("busy"); renderThumbs();
+    v.remove(); URL.revokeObjectURL(url); progress(null); document.body.classList.remove("busy"); renderThumbs();
+    $("go").textContent = "Zusammenfassen"; $("cancel").hidden = true;
   }
 }
 
 $("go").addEventListener("click", async () => {
   const key = $("key").value.trim();
   if (!PROXY_URL && !key) { status("Bitte den DeepSeek-API-Key eingeben.", true); $("key").focus(); return; }
-  $("go").disabled = true; $("out").hidden = true; document.body.classList.add("busy");
+  $("go").disabled = true; $("out").hidden = true; document.body.classList.add("busy"); $("go").textContent = "Wird verarbeitet …";
   let worker;
   try {
     status("OCR-Engine wird geladen …"); progress(0);
@@ -395,7 +417,7 @@ $("go").addEventListener("click", async () => {
     status(e.message || String(e), true);
   } finally {
     if (worker) worker.terminate();
-    progress(null); document.body.classList.remove("busy"); $("go").disabled = files.length === 0;
+    progress(null); document.body.classList.remove("busy"); $("go").textContent = "Zusammenfassen"; $("go").disabled = files.length === 0;
   }
 });
 
