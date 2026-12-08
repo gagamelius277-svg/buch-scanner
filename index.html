@@ -82,8 +82,8 @@ details pre{white-space:pre-wrap;word-break:break-word;font:.85rem/1.5 ui-monosp
 <h1>Buchseiten zusammenfassen</h1>
 <p class="sub">Fotos hochladen. Der Text wird auf deinem Gerät erkannt und von DeepSeek zusammengefasst.</p>
 
-<label id="drop" for="file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7a2 2 0 0 1 2-2h2l1.5-2h5L16 5h2a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><circle cx="12" cy="13" r="3.5"/></svg><b>Fotos auswählen</b><span>oder hierher ziehen</span></label>
-<input id="file" type="file" accept="image/*" multiple hidden>
+<label id="drop" for="file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7a2 2 0 0 1 2-2h2l1.5-2h5L16 5h2a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><circle cx="12" cy="13" r="3.5"/></svg><b>Fotos oder Video auswählen</b><span>oder hierher ziehen. Bei Videos jede Seite kurz ruhig halten.</span></label>
+<input id="file" type="file" accept="image/*,video/*" multiple hidden>
 <ul id="thumbs"></ul>
 
 <div class="field">
@@ -100,6 +100,11 @@ details pre{white-space:pre-wrap;word-break:break-word;font:.85rem/1.5 ui-monosp
     <option value="detail">Sehr ausführlich</option>
     <option value="stichpunkte">Nur Stichpunkte</option>
   </select>
+  <select id="split" aria-label="Doppelseiten">
+    <option value="auto" selected>Doppelseiten: automatisch</option>
+    <option value="always">Immer in 2 Seiten teilen</option>
+    <option value="never">Nie teilen</option>
+  </select>
 </div>
 <button class="main" id="go" disabled>Zusammenfassen</button>
 <div id="status" role="status"></div>
@@ -111,7 +116,7 @@ details pre{white-space:pre-wrap;word-break:break-word;font:.85rem/1.5 ui-monosp
   <details><summary>Erkannten Text anzeigen</summary><pre id="raw"></pre></details>
 </section>
 
-<p class="note">Bilder und Text werden nur im Arbeitsspeicher gehalten und nicht gespeichert. Der erkannte Text wird zur Zusammenfassung an DeepSeek gesendet. Der API-Key bleibt im Feld und verschwindet beim Neuladen.</p>
+<p class="note">Bilder, Videos und Text werden nur im Arbeitsspeicher gehalten und nicht gespeichert. Der erkannte Text wird zur Zusammenfassung an DeepSeek gesendet. Der API-Key bleibt im Feld und verschwindet beim Neuladen.</p>
 </main>
 
 <script>
@@ -122,8 +127,9 @@ const API_URL = "https://api.deepseek.com/chat/completions";
 const MODEL = "deepseek-chat";
 const TESS_SRC = "https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js";
 const MAX_SIDE = 2200;
+const LANG_PATH = "https://tessdata.projectnaptha.com/4.0.0_best";
 
-const SYSTEM_BASE = "Du erhältst per OCR erkannten Text aus Fotos von Buchseiten. Er kann Erkennungsfehler, Kopf- und Fußzeilen sowie Seitenzahlen enthalten; korrigiere offensichtliche Fehler stillschweigend und ignoriere Seitenzahlen und Kopfzeilen. Antworte auf Deutsch und erfinde nichts, was nicht im Text steht. Format: Markdown mit ## Überschriften, - Listen und **fett**.";
+const SYSTEM_BASE = "Du erhältst per OCR erkannten Text aus Fotos von Buchseiten. Er kann Erkennungsfehler, Kopf- und Fußzeilen sowie Seitenzahlen enthalten; ignoriere Seitenzahlen und Kopfzeilen. Wörter in ⟦doppelten Klammern⟧ hat die OCR nur unsicher erkannt. Wenn ein Wort (markiert oder nicht) kein echtes Wort ergibt oder keinen Sinn macht, rate anhand des Zusammenhangs das wahrscheinlich gemeinte Wort und verwende es stillschweigend; gib die Klammern nie aus. Bist du bei einem Namen, einer Zahl oder einem Fachbegriff wirklich unsicher, setze (?) direkt dahinter, statt etwas zu erfinden. Antworte auf Deutsch und füge keine Inhalte hinzu, die sich nicht aus dem Text ableiten lassen. Format: Markdown mit ## Überschriften, - Listen und **fett**.";
 const MODES = {
   kurz: { max: 700, p: "Fasse den Text kurz zusammen: höchstens 5 Sätze (ca. 80 Wörter) mit der Kernaussage und dem Wichtigsten. Keine Überschriften, keine Liste." },
   standard: { max: 2000, p: "Erstelle eine verständliche, gut strukturierte Zusammenfassung: zuerst die Kernaussage in 2–3 Sätzen, danach die wichtigsten Informationen als Stichpunkte, bei längeren Texten mit Zwischenüberschriften. Nenne wichtige Begriffe, Namen und Zahlen." },
@@ -144,9 +150,10 @@ input.addEventListener("change", () => { add([...input.files]); input.value = ""
 ["dragleave", "drop"].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove("over"); }));
 drop.addEventListener("drop", ev => add([...ev.dataTransfer.files]));
 
-function add(list) {
+async function add(list) {
   for (const f of list) if (f.type.startsWith("image/")) files.push({ file: f, url: URL.createObjectURL(f) });
   renderThumbs();
+  for (const f of list) if (f.type.startsWith("video/")) await addVideo(f);
 }
 function renderThumbs() {
   const ul = $("thumbs");
@@ -176,14 +183,173 @@ function loadTesseract() {
   });
 }
 
-async function toCanvas(file) {
-  const bmp = await createImageBitmap(file);
-  const scale = Math.min(1, MAX_SIDE / Math.max(bmp.width, bmp.height));
+function pageCanvas(bmp, x, y, w, h) {
+  const k = Math.min(1, MAX_SIDE / Math.max(w, h));
   const c = document.createElement("canvas");
-  c.width = Math.round(bmp.width * scale); c.height = Math.round(bmp.height * scale);
-  c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
-  bmp.close();
+  c.width = Math.round(w * k); c.height = Math.round(h * k);
+  c.getContext("2d").drawImage(bmp, x, y, w, h, 0, 0, c.width, c.height);
   return c;
+}
+
+// Doppelseiten: sucht den leeren Streifen um den Buchfalz und teilt dort.
+function splitRects(bmp, mode) {
+  const W = bmp.width, H = bmp.height, one = [{ x: 0, y: 0, w: W, h: H }];
+  if (mode === "never" || (mode === "auto" && W / H < 1.1)) return one;
+  const sw = 400, sh = Math.max(1, Math.round(H * sw / W));
+  const c = document.createElement("canvas"); c.width = sw; c.height = sh;
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(bmp, 0, 0, sw, sh);
+  const d = ctx.getImageData(0, 0, sw, sh).data, g = new Float32Array(sw * sh);
+  let mean = 0;
+  for (let i = 0; i < g.length; i++) { g[i] = d[i * 4] * 0.3 + d[i * 4 + 1] * 0.59 + d[i * 4 + 2] * 0.11; mean += g[i]; }
+  mean /= g.length;
+  let sd = 0; for (const v of g) sd += (v - mean) ** 2; sd = Math.sqrt(sd / g.length);
+  const ink = new Float32Array(sw);
+  for (let x = 0; x < sw; x++) { let n = 0; for (let y = 0; y < sh; y++) if (g[y * sw + x] < mean - 0.6 * sd) n++; ink[x] = n / sh; }
+  const sm = ink.map((_, x) => { let a = 0, n = 0; for (let k = -4; k <= 4; k++) if (x + k >= 0 && x + k < sw) { a += ink[x + k]; n++; } return a / n; });
+  const a = Math.round(sw * 0.38), b = Math.round(sw * 0.62);
+  let m = a; for (let x = a; x <= b; x++) if (sm[x] < sm[m]) m = x;
+  const avg = (x0, x1) => { let t = 0; for (let x = x0; x < x1; x++) t += sm[x]; return t / Math.max(1, x1 - x0); };
+  const side = Math.min(avg(Math.round(sw * 0.08), a), avg(b, Math.round(sw * 0.92)));
+  const clear = side > 0.02 && sm[m] < 0.4 * side;
+  if (mode === "auto" && !clear && W / H < 1.6) return one;
+  let lo = m, hi = m; const lim = sm[m] * 1.5 + 0.01;
+  while (lo > a && sm[lo - 1] <= lim) lo--;
+  while (hi < b && sm[hi + 1] <= lim) hi++;
+  const cut = Math.round((lo + hi) / 2 / sw * W);
+  return [{ x: 0, y: 0, w: cut, h: H }, { x: cut, y: 0, w: W - cut, h: H }];
+}
+
+// Graustufen + Schatten/Beleuchtung glätten + Kontrast, kleine Quellen hochskalieren.
+function enhance(src) {
+  const k = Math.max(src.width, src.height) < 1600 ? 1800 / Math.max(src.width, src.height) : 1;
+  const c = document.createElement("canvas");
+  c.width = Math.round(src.width * k); c.height = Math.round(src.height * k);
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(src, 0, 0, c.width, c.height);
+  const w = c.width, h = c.height, id = ctx.getImageData(0, 0, w, h), d = id.data, n = w * h;
+  const g = new Uint8ClampedArray(n);
+  for (let i = 0, j = 0; i < n; i++, j += 4) g[i] = (d[j] * 77 + d[j + 1] * 151 + d[j + 2] * 28) >> 8;
+  const W = w + 1, I = new Uint32Array(W * (h + 1));
+  for (let y = 1; y <= h; y++) { let row = 0; for (let x = 1; x <= w; x++) { row += g[(y - 1) * w + x - 1]; I[y * W + x] = I[(y - 1) * W + x] + row; } }
+  const r = Math.max(12, Math.round(Math.min(w, h) / 14));
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1);
+      const m = (I[y1 * W + x1] - I[y0 * W + x1] - I[y1 * W + x0] + I[y0 * W + x0]) / ((x1 - x0) * (y1 - y0));
+      const v = (g[y * w + x] / (m + 1) - 0.5) / 0.42, o = v <= 0 ? 0 : v >= 1 ? 255 : v * 255, j = (y * w + x) * 4;
+      d[j] = d[j + 1] = d[j + 2] = o;
+    }
+  }
+  ctx.putImageData(id, 0, 0);
+  return c;
+}
+
+function rotate(c, deg) {
+  const r = document.createElement("canvas"), side = deg === 90 || deg === 270;
+  r.width = side ? c.height : c.width; r.height = side ? c.width : c.height;
+  const x = r.getContext("2d");
+  x.translate(r.width / 2, r.height / 2); x.rotate(deg * Math.PI / 180); x.drawImage(c, -c.width / 2, -c.height / 2);
+  return r;
+}
+
+function clean(t) {
+  return t.replace(/(\p{L})-\n(\p{Ll})/gu, "$1$2").split("\n").filter(l => !l.trim() || /[\p{L}\p{N}]/u.test(l)).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+// Baut den Text aus den Wörtern und markiert unsicher erkannte mit ⟦ ⟧, damit DeepSeek sie gezielt prüft.
+function marked(d) {
+  if (!d.paragraphs || !d.paragraphs.length) return d.text;
+  return d.paragraphs.map(p => p.lines.map(l => l.words.map(w => w.confidence < 60 && /\p{L}/u.test(w.text) ? "⟦" + w.text + "⟧" : w.text).join(" ")).join("\n")).join("\n\n");
+}
+
+// Liest eine Seite; bei schlechter Erkennung wird zusätzlich gedreht probiert (Foto im Querformat).
+async function readPage(worker, page) {
+  const img = enhance(page);
+  let r = (await worker.recognize(img)).data;
+  if (r.confidence < 40) {
+    for (const deg of [90, 270]) {
+      const rc = rotate(img, deg), rr = (await worker.recognize(rc)).data;
+      rc.width = rc.height = 0;
+      if (rr.confidence > r.confidence + 15) r = rr;
+    }
+  }
+  img.width = img.height = 0;
+  return { text: clean(marked(r)), conf: r.confidence };
+}
+
+// ---- Video-Modus: Frames abtasten, ruhige Abschnitte = Seiten, schärfster Frame pro Seite ----
+const seek = (v, t) => new Promise(res => {
+  const done = () => { v.removeEventListener("seeked", done); clearTimeout(to); res(); };
+  const to = setTimeout(done, 4000);
+  v.addEventListener("seeked", done); v.currentTime = t;
+});
+
+function analyse(d, w, h, t) {
+  const g = new Uint8Array(w * h);
+  for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = (d[j] * 77 + d[j + 1] * 151 + d[j + 2] * 28) >> 8;
+  let s = 0, s2 = 0, n = 0;
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    const i = y * w + x, l = 4 * g[i] - g[i - 1] - g[i + 1] - g[i - w] - g[i + w];
+    s += l; s2 += l * l; n++;
+  }
+  const sig = new Float32Array(3072), cnt = new Float32Array(3072);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const k = ((y * 48 / h) | 0) * 64 + ((x * 64 / w) | 0); sig[k] += g[y * w + x]; cnt[k]++; }
+  let m = 0; for (let k = 0; k < 3072; k++) { sig[k] /= cnt[k]; m += sig[k]; } m /= 3072;
+  for (let k = 0; k < 3072; k++) sig[k] -= m;
+  return { t, sharp: s2 / n - (s / n) ** 2, sig };
+}
+const sigDiff = (a, b) => { let s = 0; for (let k = 0; k < a.length; k++) s += Math.abs(a[k] - b[k]); return s / a.length; };
+
+async function addVideo(file) {
+  const url = URL.createObjectURL(file), v = document.createElement("video");
+  v.muted = true; v.playsInline = true; v.preload = "auto"; v.src = url;
+  document.body.classList.add("busy"); $("go").disabled = true;
+  try {
+    await new Promise((res, rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error("Das Video konnte nicht gelesen werden.")); });
+    const dur = v.duration;
+    if (!isFinite(dur) || dur < 1) throw new Error("Das Video ist zu kurz oder unlesbar.");
+    const step = Math.max(0.2, dur / 600), sw = 480, sh = Math.max(1, Math.round(sw * v.videoHeight / v.videoWidth));
+    const c = document.createElement("canvas"); c.width = sw; c.height = sh;
+    const ctx = c.getContext("2d", { willReadFrequently: true }), samples = [];
+    for (let t = 0; t < dur; t += step) {
+      await seek(v, Math.min(t, dur - 0.05));
+      ctx.drawImage(v, 0, 0, sw, sh);
+      samples.push(analyse(ctx.getImageData(0, 0, sw, sh).data, sw, sh, t));
+      progress(t / dur * 0.8); status("Video wird analysiert … " + Math.round(t / dur * 100) + " %");
+    }
+    const diffs = samples.map((s, i) => i ? sigDiff(samples[i - 1].sig, s.sig) : 0);
+    const sorted = diffs.slice(1).sort((a, b) => a - b), D = Math.max(6, (sorted[sorted.length >> 1] || 0) * 4);
+    const runs = []; let cur = [samples[0]];
+    for (let i = 1; i < samples.length; i++) { if (diffs[i] > D) { runs.push(cur); cur = []; } cur.push(samples[i]); }
+    runs.push(cur);
+    const best = [];
+    for (const r of runs) {
+      if (r.length < 2) continue;
+      const pool = r.length >= 4 ? r.slice(1, -1) : r, top = pool.reduce((a, b) => b.sharp > a.sharp ? b : a);
+      const prev = best[best.length - 1];
+      if (prev && sigDiff(prev.sig, top.sig) < D * 0.25) { if (top.sharp > prev.sharp) best[best.length - 1] = top; }
+      else best.push(top);
+    }
+    if (!best.length) throw new Error("Keine ruhigen Seiten gefunden. Halte jede Seite etwa eine Sekunde still ins Bild.");
+    const full = document.createElement("canvas"), k = Math.min(1, MAX_SIDE / Math.max(v.videoWidth, v.videoHeight));
+    full.width = Math.round(v.videoWidth * k); full.height = Math.round(v.videoHeight * k);
+    const fctx = full.getContext("2d");
+    for (let i = 0; i < best.length; i++) {
+      status("Beste Bilder werden ausgewählt … " + (i + 1) + " von " + best.length); progress(0.8 + 0.2 * i / best.length);
+      await seek(v, best[i].t); fctx.drawImage(v, 0, 0, full.width, full.height);
+      const blob = await new Promise(r => full.toBlob(r, "image/jpeg", 0.92));
+      files.push({ file: blob, url: URL.createObjectURL(blob) });
+    }
+    renderThumbs();
+    status(best.length + " Seiten im Video gefunden. Prüfe die Vorschau und entferne falsche Bilder mit ×.");
+  } catch (e) {
+    status(e.message || String(e), true);
+  } finally {
+    URL.revokeObjectURL(url); progress(null); document.body.classList.remove("busy"); renderThumbs();
+  }
 }
 
 $("go").addEventListener("click", async () => {
@@ -194,17 +360,23 @@ $("go").addEventListener("click", async () => {
   try {
     status("OCR-Engine wird geladen …"); progress(0);
     await loadTesseract();
-    let current = 0;
-    worker = await Tesseract.createWorker($("lang").value, 1, {
-      logger: m => { if (m.status === "recognizing text") progress((current + m.progress) / files.length); }
-    });
-    const pages = [];
+    let current = 0, partIdx = 0, nParts = 1;
+    const logger = m => { if (m.status === "recognizing text") progress((current + (partIdx + m.progress) / nParts) / files.length); };
+    try { worker = await Tesseract.createWorker($("lang").value, 1, { langPath: LANG_PATH, logger }); }
+    catch { worker = await Tesseract.createWorker($("lang").value, 1, { logger }); }
+    await worker.setParameters({ tessedit_pageseg_mode: "3", user_defined_dpi: "300", preserve_interword_spaces: "1" });
+    const pages = [], weak = [];
     for (current = 0; current < files.length; current++) {
-      status("Seite " + (current + 1) + " von " + files.length + " wird gelesen …");
-      const canvas = await toCanvas(files[current].file);
-      const { data } = await worker.recognize(canvas);
-      canvas.width = canvas.height = 0;
-      pages.push(data.text.trim());
+      status("Bild " + (current + 1) + " von " + files.length + " wird gelesen …");
+      const bmp = await createImageBitmap(files[current].file), rects = splitRects(bmp, $("split").value);
+      nParts = rects.length;
+      for (partIdx = 0; partIdx < rects.length; partIdx++) {
+        const r = rects[partIdx], page = pageCanvas(bmp, r.x, r.y, r.w, r.h), out = await readPage(worker, page);
+        page.width = page.height = 0;
+        pages.push(out.text);
+        if (out.conf < 55) weak.push(pages.length);
+      }
+      bmp.close();
     }
     await worker.terminate(); worker = null;
 
@@ -216,7 +388,8 @@ $("go").addEventListener("click", async () => {
     $("sum").innerHTML = md(summaryText);
     [...$("sum").children].forEach((el, i) => el.style.animationDelay = Math.min(i * 70, 1000) + "ms");
     $("raw").textContent = text;
-    $("out").hidden = false; status("");
+    $("out").hidden = false;
+    status(weak.length ? "Hinweis: Seite " + weak.join(", ") + " wurde schlecht erkannt. Bitte das Foto prüfen." : "");
     $("out").scrollIntoView({ behavior: "smooth", block: "start" });
   } catch (e) {
     status(e.message || String(e), true);
