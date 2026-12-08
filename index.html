@@ -40,7 +40,7 @@ h1{margin:14px 0 8px;font-weight:800;font-size:clamp(2.1rem,8vw,3.2rem);line-hei
 #thumbs button{position:absolute;top:5px;right:5px;width:26px;height:26px;border:0;border-radius:50%;background:rgba(0,0,0,.6);color:#fff;font-size:16px;line-height:1;cursor:pointer;backdrop-filter:blur(6px);transition:transform .2s,background .2s}
 #thumbs button:hover{transform:rotate(90deg);background:var(--g3)}
 .field{margin-top:18px;display:flex;flex-wrap:wrap;gap:10px;animation-delay:.24s}
-input[type=password],select{flex:1 1 200px;min-width:0;padding:13px 15px;border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--ink);font:inherit;backdrop-filter:blur(14px);transition:border-color .2s,box-shadow .2s}
+input[type=password],input[type=number],select{flex:1 1 200px;min-width:0;padding:13px 15px;border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--ink);font:inherit;backdrop-filter:blur(14px);transition:border-color .2s,box-shadow .2s}
 select{flex:1 1 170px}
 input[type=password]{flex-basis:100%}
 select option{color:#111}
@@ -108,6 +108,7 @@ details pre{white-space:pre-wrap;word-break:break-word;font:.85rem/1.5 ui-monosp
     <option value="always">Immer in 2 Seiten teilen</option>
     <option value="never">Nie teilen</option>
   </select>
+  <input id="count" type="number" min="1" max="500" inputmode="numeric" placeholder="Seiten im Video (optional)" aria-label="Ungefähre Seitenzahl im Video">
 </div>
 <button class="main" id="go" disabled>Zusammenfassen</button>
 <div id="status" role="status"></div>
@@ -328,7 +329,7 @@ async function addVideo(file) {
     try { await Promise.race([v.play(), new Promise(r => setTimeout(r, 3000))]); v.pause(); } catch {}
     const dur = v.duration;
     if (!isFinite(dur) || dur < 1) throw new Error("Das Video ist zu kurz oder unlesbar.");
-    const step = Math.max(0.2, dur / 600), sw = 480, sh = Math.max(1, Math.round(sw * v.videoHeight / v.videoWidth));
+    const step = Math.max(0.25, dur / 700), sw = 480, sh = Math.max(1, Math.round(sw * v.videoHeight / v.videoWidth));
     const c = document.createElement("canvas"); c.width = sw; c.height = sh;
     const ctx = c.getContext("2d", { willReadFrequently: true }), samples = [];
     let fails = 0;
@@ -341,20 +342,34 @@ async function addVideo(file) {
       samples.push(analyse(ctx.getImageData(0, 0, sw, sh).data, sw, sh, t));
       progress(t / dur * 0.8); status("Video wird analysiert … " + Math.round(t / dur * 100) + " %");
     }
-    const diffs = samples.map((s, i) => i ? sigDiff(samples[i - 1].sig, s.sig) : 0);
-    const sorted = diffs.slice(1).sort((a, b) => a - b), D = Math.max(6, (sorted[sorted.length >> 1] || 0) * 4);
-    const runs = []; let cur = [samples[0]];
-    for (let i = 1; i < samples.length; i++) { if (diffs[i] > D) { runs.push(cur); cur = []; } cur.push(samples[i]); }
-    runs.push(cur);
-    const best = [];
-    for (const r of runs) {
-      if (r.length < 2) continue;
-      const pool = r.length >= 4 ? r.slice(1, -1) : r, top = pool.reduce((a, b) => b.sharp > a.sharp ? b : a);
-      const prev = best[best.length - 1];
-      if (prev && sigDiff(prev.sig, top.sig) < D * 0.25) { if (top.sharp > prev.sharp) best[best.length - 1] = top; }
-      else best.push(top);
+    const n = samples.length, diffs = samples.map((s, i) => i ? sigDiff(samples[i - 1].sig, s.sig) : 0);
+    const dm = ([...diffs].slice(1).sort((a, b) => a - b)[n >> 1] || 0) + 1;
+    const S = samples.map((s, i) => (samples[Math.max(0, i - 1)].sharp + s.sharp + samples[Math.min(n - 1, i + 1)].sharp) / 3);
+    const win = Math.max(4, Math.round(2 / step));
+    const score = S.map((v, i) => {
+      let mx = 0; for (let j = Math.max(0, i - win); j <= Math.min(n - 1, i + win); j++) mx = Math.max(mx, S[j]);
+      return 5 * (mx ? 1 - v / mx : 0) + Math.max(diffs[i], diffs[Math.min(n - 1, i + 1)]) / dm;
+    });
+    const peaks = [];
+    for (let i = 1; i < n - 1; i++) { let ok = true; for (let j = Math.max(0, i - 2); j <= Math.min(n - 1, i + 2); j++) if (score[j] > score[i]) ok = false; if (ok) peaks.push(i); }
+    peaks.sort((a, b) => score[b] - score[a]);
+    // Adaptive Schwelle statt fixem Wert: Grundrauschen des Videos + Abstand
+    const srt = [...score].sort((a, b) => a - b), med = srt[n >> 1];
+    const mad = score.map(x => Math.abs(x - med)).sort((a, b) => a - b)[n >> 1] || 0.1;
+    const thr = med + Math.max(0.6, 3 * mad), gap = Math.max(2, Math.round(1 / step));
+    const want = parseInt($("count").value, 10), pick = [];
+    for (const i of peaks) {
+      if (want > 1 ? pick.length >= want - 1 : score[i] < thr) break;
+      if (pick.every(c => Math.abs(c - i) >= gap)) pick.push(i);
     }
-    if (!best.length) throw new Error("Keine ruhigen Seiten gefunden. Halte jede Seite etwa eine Sekunde still ins Bild.");
+    const cut = pick.sort((a, b) => a - b);
+    console.log("Seitenerkennung: Schwelle", thr.toFixed(2), "Schnitte", cut.length, "Top-Peaks", peaks.slice(0, 40).map(i => score[i].toFixed(2) + "@" + samples[i].t.toFixed(1) + "s").join(" "));
+    const edges = [0, ...cut, n], best = [];
+    for (let k = 0; k < edges.length - 1; k++) {
+      const pool = samples.slice(k === 0 ? 0 : edges[k] + 1, k === edges.length - 2 ? n : edges[k + 1]);
+      if (pool.length) best.push(pool.reduce((a, b) => b.sharp > a.sharp ? b : a));
+    }
+    if (!best.length) throw new Error("Keine Seiten gefunden. Halte jede Seite etwa eine Sekunde still ins Bild.");
     const full = document.createElement("canvas"), k = Math.min(1, MAX_SIDE / Math.max(v.videoWidth, v.videoHeight));
     full.width = Math.round(v.videoWidth * k); full.height = Math.round(v.videoHeight * k);
     const fctx = full.getContext("2d");
@@ -365,7 +380,7 @@ async function addVideo(file) {
       files.push({ file: blob, url: URL.createObjectURL(blob) });
     }
     renderThumbs();
-    status(best.length + " Seiten im Video gefunden. Prüfe die Vorschau und entferne falsche Bilder mit ×.");
+    status(best.length + " Seiten im Video gefunden. Prüfe die Vorschau und entferne falsche Bilder mit ×." + (want > 1 ? "" : " Stimmt die Zahl nicht? Trage oben die Seitenzahl ein und wähle das Video erneut."));
   } catch (e) {
     status(e.message || String(e), true);
   } finally {
